@@ -26,6 +26,15 @@ _ORDER_BY_COLUMN: dict[str, str] = {
 
 VALID_ORDER_BY_FIELDS: frozenset[str] = frozenset(_ORDER_BY_COLUMN)
 
+# Joins the room's current power levels event. `{src}` is the alias of the row source
+# providing `room_id`; format it with a literal from this module, never user input.
+_POWER_LEVELS_JOIN = """
+            LEFT JOIN current_state_events pl_cse
+                ON pl_cse.room_id = {src}.room_id
+                AND pl_cse.type = 'm.room.power_levels'
+                AND pl_cse.state_key = ''
+            LEFT JOIN event_json pl_ej ON pl_ej.event_id = pl_cse.event_id"""
+
 
 class ManagedRoomRepository:
     def __init__(self, api: ModuleApi) -> None:
@@ -140,8 +149,11 @@ class ManagedRoomRepository:
         if self._using_postgres:
             agg_select = "JSONB_AGG(DISTINCT g.value) FILTER (WHERE g.value IS NOT NULL) AS merged_groups"
             array_join = "LEFT JOIN jsonb_array_elements_text(ad.content::jsonb -> 'groups') g(value) ON TRUE"
-            order_by_sql = (
+            page_order_by = (
                 f"ORDER BY {order_col} {direction} NULLS LAST, inner_q.room_id ASC"
+            )
+            order_by_sql = (
+                f"ORDER BY page.sort_key {direction} NULLS LAST, page.room_id ASC"
             )
         else:
             agg_select = "JSON_GROUP_ARRAY(DISTINCT g.value) FILTER (WHERE g.value IS NOT NULL) AS merged_groups"
@@ -149,35 +161,52 @@ class ManagedRoomRepository:
                 "LEFT JOIN json_each(json_extract(ad.content, '$.groups')) g ON TRUE"
             )
             # Use CASE to put NULLs last regardless of direction
-            order_by_sql = f"ORDER BY CASE WHEN {order_col} IS NULL THEN 1 ELSE 0 END, {order_col} {direction}, inner_q.room_id ASC"
+            page_order_by = f"ORDER BY CASE WHEN {order_col} IS NULL THEN 1 ELSE 0 END, {order_col} {direction}, inner_q.room_id ASC"
+            order_by_sql = f"ORDER BY CASE WHEN page.sort_key IS NULL THEN 1 ELSE 0 END, page.sort_key {direction}, page.room_id ASC"
 
         sql = f"""
             SELECT
-                inner_q.room_id,
-                inner_q.merged_groups,
-                rs.name,
-                rs.topic,
-                rs.canonical_alias,
-                rs.avatar,
-                rs.guest_access,
-                rs.history_visibility,
-                rc.joined_members
+                page.room_id,
+                page.merged_groups,
+                page.name,
+                page.topic,
+                page.canonical_alias,
+                page.avatar,
+                page.guest_access,
+                page.history_visibility,
+                page.joined_members,
+                pl_ej.json
             FROM (
                 SELECT
-                    ad.room_id,
-                    {agg_select}
-                FROM room_account_data ad
-                {array_join}
-                WHERE ad.account_data_type = ?
-                {group_filter_sql}
-                GROUP BY ad.room_id
-            ) inner_q
-            LEFT JOIN room_stats_state rs ON rs.room_id = inner_q.room_id
-            LEFT JOIN room_stats_current rc ON rc.room_id = inner_q.room_id
-            {extra_joins}
-            {search_filter_sql}
+                    inner_q.room_id,
+                    inner_q.merged_groups,
+                    rs.name,
+                    rs.topic,
+                    rs.canonical_alias,
+                    rs.avatar,
+                    rs.guest_access,
+                    rs.history_visibility,
+                    rc.joined_members,
+                    {order_col} AS sort_key
+                FROM (
+                    SELECT
+                        ad.room_id,
+                        {agg_select}
+                    FROM room_account_data ad
+                    {array_join}
+                    WHERE ad.account_data_type = ?
+                    {group_filter_sql}
+                    GROUP BY ad.room_id
+                ) inner_q
+                LEFT JOIN room_stats_state rs ON rs.room_id = inner_q.room_id
+                LEFT JOIN room_stats_current rc ON rc.room_id = inner_q.room_id
+                {extra_joins}
+                {search_filter_sql}
+                {page_order_by}
+                LIMIT ? OFFSET ?
+            ) page
+            {_POWER_LEVELS_JOIN.format(src="page")}
             {order_by_sql}
-            LIMIT ? OFFSET ?
         """
         rows = await self._store.db_pool.execute(
             "get_managed_rooms_paginated",
@@ -219,7 +248,8 @@ class ManagedRoomRepository:
                 rs.avatar,
                 rs.guest_access,
                 rs.history_visibility,
-                rc.joined_members
+                rc.joined_members,
+                pl_ej.json
             FROM (
                 SELECT
                     ad.room_id,
@@ -232,6 +262,7 @@ class ManagedRoomRepository:
             ) inner_q
             LEFT JOIN room_stats_state rs ON rs.room_id = inner_q.room_id
             LEFT JOIN room_stats_current rc ON rc.room_id = inner_q.room_id
+            {_POWER_LEVELS_JOIN.format(src="inner_q")}
         """
         rows = await self._store.db_pool.execute(
             "get_managed_room",
@@ -346,6 +377,7 @@ class ManagedRoomRepository:
             guest_access,
             history_visibility,
             joined_members,
+            power_levels_raw,
         ) = row
 
         if groups_raw:
@@ -374,5 +406,9 @@ class ManagedRoomRepository:
             entry["guest_can_join"] = guest_access == "can_join"
         if joined_members is not None:
             entry["num_joined_members"] = joined_members
+
+        # Absent for rooms with no current m.room.power_levels event.
+        if power_levels_raw:
+            entry["power_levels"] = json.loads(power_levels_raw)["content"]
 
         return entry
