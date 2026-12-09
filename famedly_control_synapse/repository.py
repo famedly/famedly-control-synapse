@@ -1,4 +1,5 @@
 import json
+from collections.abc import Sequence
 
 from synapse.module_api import ModuleApi
 from synapse.storage.engines import PostgresEngine
@@ -84,6 +85,34 @@ class ManagedRoomRepository:
             params.extend([search_term, pattern, alias_pattern])
 
         return group_filter_sql, search_filter_sql, params
+
+    async def _get_power_levels(self, room_ids: Sequence[str]) -> dict[str, JsonDict]:
+        """Fetch the current `m.room.power_levels` content of the given rooms.
+
+        Looked up separately from the room listing queries so that the
+        `event_json` rows are only read for the rooms actually returned.
+
+        Returns:
+            Dict mapping room ID to power levels content. Rooms without a
+            current power levels event are absent from it.
+        """
+        if not room_ids:
+            return {}
+
+        placeholders = ", ".join("?" * len(room_ids))
+        rows = await self._store.db_pool.execute(
+            "get_power_levels_for_rooms",
+            f"""
+            SELECT cse.room_id, ej.json
+            FROM current_state_events cse
+            INNER JOIN event_json ej ON ej.event_id = cse.event_id
+            WHERE cse.type = 'm.room.power_levels'
+                AND cse.state_key = ''
+                AND cse.room_id IN ({placeholders})
+            """,
+            *room_ids,
+        )
+        return {room_id: json.loads(raw)["content"] for room_id, raw in rows}
 
     async def count_managed_rooms(
         self,
@@ -188,7 +217,8 @@ class ManagedRoomRepository:
             offset,
         )
 
-        return [self._row_to_room_entry(row) for row in rows]
+        power_levels = await self._get_power_levels([row[0] for row in rows])
+        return [self._row_to_room_entry(row, power_levels.get(row[0])) for row in rows]
 
     async def get_managed_room(self, room_id: str) -> JsonDict | None:
         """Fetch a single managed room as a ManagedRoomChunk.
@@ -241,7 +271,9 @@ class ManagedRoomRepository:
         )
         if not rows:
             return None
-        return self._row_to_room_entry(rows[0])
+
+        power_levels = await self._get_power_levels([room_id])
+        return self._row_to_room_entry(rows[0], power_levels.get(room_id))
 
     async def get_rooms_by_group(self) -> dict[str, list[tuple[str, str]]]:
         """Get a mapping of group_id to list of (room_id, admin_user_id).
@@ -335,7 +367,7 @@ class ManagedRoomRepository:
         return bool(rows)
 
     @staticmethod
-    def _row_to_room_entry(row: tuple) -> JsonDict:
+    def _row_to_room_entry(row: tuple, power_levels: JsonDict | None) -> JsonDict:
         (
             room_id,
             groups_raw,
@@ -374,5 +406,7 @@ class ManagedRoomRepository:
             entry["guest_can_join"] = guest_access == "can_join"
         if joined_members is not None:
             entry["num_joined_members"] = joined_members
+        if power_levels is not None:
+            entry["power_levels"] = power_levels
 
         return entry

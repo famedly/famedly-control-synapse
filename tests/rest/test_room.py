@@ -1787,6 +1787,26 @@ class TestListManagedRooms(ModuleApiTestCase):
         assert "next_batch" not in channel.json_body
         assert "prev_batch" in channel.json_body
 
+    def test_list_includes_power_levels(self, mock_get_group_members) -> None:
+        """Each chunk carries the current m.room.power_levels content."""
+        mock_get_group_members.return_value = []
+        room_id = self._create_managed_room(name="PL Room", groups=[])
+
+        channel = self.make_request(
+            method="GET",
+            path=self.LIST_PATH,
+            access_token=self.creator_access_token,
+            shorthand=False,
+        )
+        assert channel.code == HTTPStatus.OK, channel.result
+        room_chunk = channel.json_body["chunk"][0]
+        assert room_chunk["room_id"] == room_id
+
+        expected = self.helper.get_state(
+            room_id, EventTypes.PowerLevels, self.creator_access_token
+        )
+        assert room_chunk["power_levels"] == expected
+
     def test_list_combined_filters(self, mock_get_group_members) -> None:
         """search_term, managed_room_group_id, and order_by work in combination."""
         mock_get_group_members.return_value = []

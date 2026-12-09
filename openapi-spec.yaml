@@ -97,7 +97,8 @@ paths:
       operationId: listManagedRooms
       summary: List managed rooms.
       description: >
-        Returns a list of all rooms marked with `de.famedly.managedRoom` account data.
+        Returns a list of all rooms marked with `de.famedly.managedRoom` account data,
+        including each room's current power levels.
         This endpoint is restricted to administrators.
       security:
         - accessToken: []
@@ -188,7 +189,7 @@ paths:
       summary: Get a single managed room.
       description: >
         Returns the managed room marked with `de.famedly.managedRoom` account data,
-        including the groups assigned to it.
+        including the groups assigned to it and its current power levels.
       security:
         - accessToken: []
       parameters:
@@ -300,6 +301,11 @@ components:
           type: boolean
         guest_can_join:
           type: boolean
+        power_levels:
+          description: >
+            The room's current power levels.
+          allOf:
+            - $ref: "#/components/schemas/PowerLevelsContent"
         de.famedly.managedRoom:
           type: object
           required: [groups]
@@ -309,6 +315,55 @@ components:
               items:
                 type: string
           description: The managed room metadata containing assigned groups.
+    PowerLevelsContent:
+      type: object
+      description: >
+        The content of an `m.room.power_levels` state event, as defined by the
+        Matrix spec. It is included in room responses so callers do not
+        have to fetch the power levels of every room individually.
+      properties:
+        ban:
+          type: integer
+          description: The level required to ban a user.
+        events:
+          type: object
+          description: The level required to send specific event types.
+          additionalProperties:
+            type: integer
+          example:
+            "m.room.power_levels": 150
+        events_default:
+          type: integer
+          description: The default level required to send message events.
+        invite:
+          type: integer
+          description: The level required to invite a user.
+        kick:
+          type: integer
+          description: The level required to kick a user.
+        redact:
+          type: integer
+          description: The level required to redact an event sent by another user.
+        state_default:
+          type: integer
+          description: The default level required to send state events.
+        users:
+          type: object
+          description: The power levels for specific users.
+          additionalProperties:
+            type: integer
+          example:
+            "@admin:example.com": 150
+        users_default:
+          type: integer
+          description: The power level for users not listed in `users`.
+        notifications:
+          type: object
+          description: The level required to trigger notifications.
+          additionalProperties:
+            type: integer
+          example:
+            room: 50
     JoinLeaveErrors:
       type: object
       description: Information on errors that occurred while changing membership in a room.
