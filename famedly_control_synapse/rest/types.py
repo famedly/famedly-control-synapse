@@ -1,4 +1,4 @@
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.fields import FieldInfo
@@ -10,7 +10,6 @@ from synapse.api.constants import (
     Membership,
 )
 from synapse.types import JsonDict
-from typing_extensions import Self
 
 
 class CreationContent(BaseModel):
