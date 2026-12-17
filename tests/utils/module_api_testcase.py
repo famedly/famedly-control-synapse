@@ -34,7 +34,6 @@ from twisted.internet.testing import MemoryReactor
 
 import tests.utils.homeserver_testcase as synapsetest
 from famedly_control_synapse.rest.types import CreateManagedRoomRequest
-from tests.utils.jwt_keys import JWT_AUTH_CONFIG
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +102,7 @@ class ModuleApiTestCase(synapsetest.HomeserverTestCase):
                     "config": {
                         "famedly_control": {
                             "api_url": "http://dummy.test/famedlyControl",
-                            "jwt_auth": JWT_AUTH_CONFIG,
+                            "token_file": "/nonexistent/famedly-control/token",
                         },
                         "auth_provider": "https://idp.example.com/",
                         # The homeserver name defaults to "test" (see

@@ -12,18 +12,21 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
-from http import HTTPStatus
-from unittest.mock import AsyncMock, MagicMock, patch
+import json
+import tempfile
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 from parameterized import parameterized
-from synapse.api.errors import HttpResponseException
 from synapse.server import HomeServer
 from synapse.util.clock import Clock
-from twisted.internet import defer
-from twisted.internet.defer import ensureDeferred
+from twisted.internet.defer import Deferred, ensureDeferred
 from twisted.internet.testing import MemoryReactor
 from twisted.trial import unittest
-from twisted.web.http_headers import Headers
+from twisted.web.resource import Resource
+from twisted.web.server import Request, Site
 
 from famedly_control_synapse.client import (
     FamedlyControlClient,
@@ -31,26 +34,27 @@ from famedly_control_synapse.client import (
     FamedlyUnknownSyncTokenError,
 )
 from famedly_control_synapse.config import FamedlyControlConfig
-from tests.utils.jwt_keys import JWT_AUTH_CONFIG
 from tests.utils.module_api_testcase import ModuleApiTestCase
+from tests.utils.server import FakeTransport
+
+GROUP_ID = "0b6a5d43-35f6-4b5d-9a5e-2f3b0c1a8e11"
+
+
+def _config(api_url: str, token_file: str, host: str | None = None):
+    return FamedlyControlConfig(
+        famedly_control={"api_url": api_url, "token_file": token_file, "host": host},
+        auth_provider="https://idp.example.com",
+        admin_user="admin",
+    )
 
 
 def _make_client(api_url: str):
-    config = FamedlyControlConfig(
-        famedly_control={
-            "api_url": api_url,
-            "jwt_auth": JWT_AUTH_CONFIG,
-        },
-        auth_provider="https://idp.example.com/",
-        admin_user="admin",
-    )
+    token_file = Path(tempfile.mkdtemp()) / "token"
+    token_file.write_text("test_token")
     api = MagicMock()
     api.http_client = MagicMock()
     api.http_client.post_json_get_json = AsyncMock()
-    client = FamedlyControlClient(api, config)
-    # The token exchange is out of scope for these tests; return a fixed token.
-    client._auth.get_access_token = AsyncMock(return_value="test_token")  # type: ignore[method-assign]
-    return api, client
+    return api, FamedlyControlClient(api, _config(api_url, str(token_file)))
 
 
 class TestClientUrlConstruction(unittest.TestCase):
@@ -69,7 +73,7 @@ class TestClientUrlConstruction(unittest.TestCase):
     def test_get_group_members_url_with_path(self):
         for api_url in self.api_urls_with_path:
             api, client = _make_client(api_url)
-            api.http_client.post_json_get_json.return_value = {"Ok": {"members": []}}
+            api.http_client.post_json_get_json.return_value = {"members": []}
             self.successResultOf(ensureDeferred(client.get_group_members("some_group")))
 
             called_uri = api.http_client.post_json_get_json.call_args[0][0]
@@ -82,7 +86,7 @@ class TestClientUrlConstruction(unittest.TestCase):
     def test_get_group_members_url_bare_domain(self):
         for api_url in self.api_urls_bare_domain:
             api, client = _make_client(api_url)
-            api.http_client.post_json_get_json.return_value = {"Ok": {"members": []}}
+            api.http_client.post_json_get_json.return_value = {"members": []}
             self.successResultOf(ensureDeferred(client.get_group_members("some_group")))
 
             called_uri = api.http_client.post_json_get_json.call_args[0][0]
@@ -96,7 +100,8 @@ class TestClientUrlConstruction(unittest.TestCase):
         for api_url in self.api_urls_with_path:
             api, client = _make_client(api_url)
             api.http_client.post_json_get_json.return_value = {
-                "Ok": {"next_sync": "1", "data": {}}
+                "next_sync": "1",
+                "data": {},
             }
             self.successResultOf(ensureDeferred(client.get_all_groups_diffs(sync=None)))
 
@@ -111,7 +116,8 @@ class TestClientUrlConstruction(unittest.TestCase):
         for api_url in self.api_urls_bare_domain:
             api, client = _make_client(api_url)
             api.http_client.post_json_get_json.return_value = {
-                "Ok": {"next_sync": "1", "data": {}}
+                "next_sync": "1",
+                "data": {},
             }
             self.successResultOf(ensureDeferred(client.get_all_groups_diffs(sync=None)))
 
@@ -123,233 +129,189 @@ class TestClientUrlConstruction(unittest.TestCase):
             )
 
 
+class _Backend(Resource):
+    """Answers every POST with the response set last and records the requests."""
+
+    isLeaf = True
+    status: int
+    body: Any
+    content_type: bytes
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[tuple[Request, Any]] = []
+
+    def render_POST(self, request: Request) -> bytes:
+        self.requests.append((request, json.loads(request.content.read())))
+        request.setResponseCode(self.status)
+        request.setHeader(b"Content-Type", self.content_type)
+        return json.dumps(self.body).encode()
+
+
 class TestClientResponse(ModuleApiTestCase):
+    """The client against a real HTTP server, as the backend answers."""
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, homeserver: HomeServer):
         super().prepare(reactor, clock, homeserver)
-        self.client = self.hs.room_control.client
-        # Bypass the real token exchange; these tests exercise the FC request path.
-        self.client._auth.get_access_token = AsyncMock(
-            return_value="dummy_token_for_testing"
+        self.token_file = Path(tempfile.mkdtemp()) / "token"
+        self.token_file.write_text("token-1\n")
+        self.reactor.lookups["fc.famedly-control.svc"] = "10.1.2.3"
+        self.backend = _Backend()
+        self.client = FamedlyControlClient(
+            self.module_api,
+            _config(
+                "http://fc.famedly-control.svc:8080/fc/group_membership_diff",
+                str(self.token_file),
+                host="example.org",
+            ),
         )
 
-    def test_auth_header_is_single_bearer_token(self) -> None:
-        """Regression: Authorization header must arrive as one value, not one per character.
+    def _serve(
+        self,
+        call: Coroutine[Any, Any, Any],
+        status: int,
+        body: Any,
+        content_type: bytes = b"application/json",
+    ) -> Deferred:
+        """Start `call` and let the backend answer it with `status` and `body`."""
+        self.backend.status = status
+        self.backend.body = body
+        self.backend.content_type = content_type
+        d = ensureDeferred(call)
+        self.pump()
+        # A later request reuses the pooled connection.
+        if self.reactor.tcpClients:
+            host, port, factory = self.reactor.tcpClients.pop()[:3]
+            assert (host, port) == ("10.1.2.3", 8080)
+            client = factory.buildProtocol(None)
+            server = Site(self.backend, reactor=self.reactor).buildProtocol(None)
+            server.makeConnection(FakeTransport(client, self.reactor, server))  # type: ignore[call-arg]
+            client.makeConnection(FakeTransport(server, self.reactor, client))  # type: ignore[call-arg]
+        # Synapse's body producer runs on the fake clock, a tick after 0.
+        self.pump(by=0.1)
+        return d
 
-        Synapse's SimpleHttpClient.post_json_get_json expects header values to be
-        lists. Passing a bare string causes Twisted to iterate over each character
-        and emit a separate Authorization header per character.
-        """
-        captured: dict[str, Headers] = {}
-        mock_response = MagicMock()
-        mock_response.code = 200
+    def _problem(self, call, code: str, status: int, **extra: Any):
+        problem = {
+            "type": f"urn:famedly-control:{code}",
+            "title": code.replace("-", " "),
+            "status": status,
+            **extra,
+        }
+        return self._serve(call, status, problem, b"application/problem+json")
 
-        async def fake_request(method, uri, headers, data=None):
-            captured["headers"] = headers
-            return mock_response
-
-        self.client.http_client.request = fake_request
-
-        with patch(
-            "synapse.http.client.readBody",
-            return_value=defer.succeed(b'{"Ok": {"members": []}}'),
-        ):
-            self.get_success(self.client.get_group_members("test_group"))
-
-        assert isinstance(captured.get("headers"), Headers)
-        auth_values = captured["headers"].getRawHeaders(b"authorization")
-        assert auth_values == [b"Bearer dummy_token_for_testing"]
-
-    def test_request_success(self) -> None:
-        """Test that client returns the expected list of member IDs on success."""
-        expected_members = ["user1_external_id", "user2_external_id"]
-
-        self.client.http_client.post_json_get_json = AsyncMock(
-            return_value={
-                "Ok": {
-                    "members": [
-                        {"user_id": "user1_external_id"},
-                        {"user_id": "user2_external_id"},
-                    ]
-                }
-            }
+    def test_request_carries_host_token_and_body(self) -> None:
+        d = self._serve(
+            self.client.get_group_members(GROUP_ID),
+            200,
+            {"members": [{"user_id": "user1"}, {"user_id": "user2"}]},
         )
-        members = self.get_success(self.client.get_group_members("test_group"))
-        assert members == expected_members
 
-    @parameterized.expand([("Forbidden", 403), ("Unauthorized", 401)])
-    def test_request_fail_with_err_response_types(
-        self, error_type, expected_code
-    ) -> None:
-        """Test that client returns 200 with Err message raises FamedlyControlError with proper code."""
-        self.client.http_client.post_json_get_json = AsyncMock(
-            return_value={"Err": {"type": error_type}}
+        assert self.get_success(d) == ["user1", "user2"]
+        [(request, body)] = self.backend.requests
+        assert request.path == b"/fc/group_membership_diff/get_group_members"
+        assert request.requestHeaders.getRawHeaders(b"host") == [b"example.org"]
+        assert request.requestHeaders.getRawHeaders(b"authorization") == [
+            b"Bearer token-1"
+        ]
+        assert body == {"group_id": GROUP_ID}
+
+    def test_get_all_groups_diffs(self) -> None:
+        d = self._serve(
+            self.client.get_all_groups_diffs(sync="7", timeout=30),
+            200,
+            {"next_sync": "8", "data": {GROUP_ID: [{"user_id": "u", "action": "Add"}]}},
         )
+
+        response = self.get_success(d)
+        assert response.next_sync == "8"
+        assert response.data[GROUP_ID][0].external_user_id == "u"
+        assert self.backend.requests[0][1] == {"timeout": 30, "sync": "7"}
+
+    def test_after_unauthorized_the_next_request_reads_the_file_again(self) -> None:
+        d = self._problem(self.client.get_group_members(GROUP_ID), "unauthorized", 401)
+        assert self.get_failure(d, FamedlyControlError).value.code == 401
+
+        self.token_file.write_text("token-2")
+        d = self._serve(self.client.get_group_members(GROUP_ID), 200, {"members": []})
+
+        self.get_success(d)
+        assert self.backend.requests[1][0].requestHeaders.getRawHeaders(
+            b"authorization"
+        ) == [b"Bearer token-2"]
+
+    @parameterized.expand([("missing", None), ("empty", " \n")])
+    def test_unusable_token_file_fails_the_request(self, _, content) -> None:
+        if content is None:
+            self.token_file.unlink()
+        else:
+            self.token_file.write_text(content)
+
         failure = self.get_failure(
-            self.client.get_group_members("test_group"), FamedlyControlError
-        )
-        assert failure.value.code == expected_code
-        assert (
-            failure.value.msg == f"Famedly Control API: Error in response: {error_type}"
-        )
-
-    def test_non_401_error_does_not_invalidate_token(self) -> None:
-        """A non-auth error (e.g. Forbidden) must leave the cached token intact."""
-        self.client._auth.invalidate = MagicMock()  # type: ignore[method-assign]
-        self.client.http_client.post_json_get_json = AsyncMock(
-            return_value={"Err": {"type": "Forbidden"}}
-        )
-        self.get_failure(
-            self.client.get_group_members("test_group"), FamedlyControlError
-        )
-        self.client._auth.invalidate.assert_not_called()
-
-    def test_401_error_does_invalidate_token(self) -> None:
-        """An auth error (e.g. Unauthorized) must invalidate the cached token."""
-        self.client._auth.invalidate = MagicMock()  # type: ignore[method-assign]
-        self.client.http_client.post_json_get_json = AsyncMock(
-            side_effect=HttpResponseException(
-                HTTPStatus.UNAUTHORIZED,
-                "You are unauthorized to make this request",
-                b"",
-            )
-        )
-        self.get_failure(
-            self.client.get_group_members("test_group"), FamedlyControlError
-        )
-        self.client._auth.invalidate.assert_called()
-
-    def test_request_fail_with_err_response_unknown_type(self) -> None:
-        """Test that client returns 200 with Err message with unknown type raises FamedlyControlError with 500 code."""
-        self.client.http_client.post_json_get_json = AsyncMock(
-            return_value={"Err": {"type": "SomeUnknownType"}}
-        )
-        failure = self.get_failure(
-            self.client.get_group_members("test_group"), FamedlyControlError
+            self.client.get_group_members(GROUP_ID), FamedlyControlError
         )
 
         assert failure.value.code == 500
-        assert (
-            failure.value.msg
-            == "Famedly Control API: Unknown error type: SomeUnknownType"
+        assert self.reactor.tcpClients == []
+
+    def test_unknown_sync_token_resets_the_sync(self) -> None:
+        d = self._problem(
+            self.client.get_all_groups_diffs(sync="1"), "unknown-sync-token", 422
+        )
+        self.get_failure(d, FamedlyUnknownSyncTokenError)
+
+    @parameterized.expand(
+        [("forbidden", 403), ("unauthorized", 401), ("internal", 500)]
+    )
+    def test_problem_keeps_its_status(self, code, status) -> None:
+        d = self._problem(self.client.get_group_members(GROUP_ID), code, status)
+
+        failure = self.get_failure(d, FamedlyControlError)
+        assert failure.value.code == status
+        assert failure.value.msg == f"Famedly Control API: {code}"
+
+    def test_invalid_request_names_its_errors(self) -> None:
+        errors = [{"path": "group_id", "error": "not a UUID"}]
+        d = self._problem(
+            self.client.get_group_members(GROUP_ID),
+            "invalid-request",
+            422,
+            errors=errors,
         )
 
-    def test_request_fail_with_err_response_not_dict(self) -> None:
-        """Test that client returns 200 with Err message with non dict format raises FamedlyControlError with 500 code."""
-        self.client.http_client.post_json_get_json = AsyncMock(
-            return_value={"Err": "SomeError"}
-        )
-        failure = self.get_failure(
-            self.client.get_group_members("test_group"), FamedlyControlError
-        )
-        assert failure.value.code == 500
-        assert (
-            failure.value.msg == "Famedly Control API: Unexpected error response format"
+        failure = self.get_failure(d, FamedlyControlError)
+        assert failure.value.code == 422
+        assert failure.value.msg == f"Famedly Control API: invalid-request {errors}"
+
+    def test_error_without_problem_keeps_its_status(self) -> None:
+        d = self._serve(
+            self.client.get_group_members(GROUP_ID), 502, "Bad Gateway", b"text/plain"
         )
 
-    def test_request_fail_with_unexpected_response(self) -> None:
-        """Test that client raises FamedlyControlError when response format is neither "Ok" nor "Err"."""
-        self.client.http_client.post_json_get_json = AsyncMock(
-            return_value={"Unexpected": "format"}
-        )
-        failure = self.get_failure(
-            self.client.get_group_members("test_group"), FamedlyControlError
-        )
+        failure = self.get_failure(d, FamedlyControlError)
         assert failure.value.code == 502
-        assert (
-            failure.value.msg
-            == "Famedly Control API: Unexpected response format: {'Unexpected': 'format'}"
+        assert failure.value.msg == "Famedly Control API: Bad Gateway"
+
+    def test_unexpected_success_body(self) -> None:
+        d = self._serve(
+            self.client.get_group_members(GROUP_ID), 200, {"members": "not_a_list"}
         )
 
-    def test_request_fail_with_http_exception(self) -> None:
-        """Test that client raises any other HTTP error raises FamedlyControlError."""
-        self.client.http_client.post_json_get_json = AsyncMock(
-            side_effect=HttpResponseException(500, "Internal Server Error", b"")
-        )
-        failure = self.get_failure(
-            self.client.get_group_members("test_group"), FamedlyControlError
-        )
-        assert failure.value.code == 500
-        assert (
-            failure.value.msg
-            == "Famedly Control API: HTTP response error: Internal Server Error"
-        )
-
-    def test_request_fail_with_validation_error(self) -> None:
-        """Test that client raises FamedlyControlError on validation error."""
-        self.client.http_client.post_json_get_json = AsyncMock(
-            return_value={
-                "Ok": {"members": "not_a_list"}
-            }  # invalid: members must be a list
-        )
-        failure = self.get_failure(
-            self.client.get_group_members("test_group"), FamedlyControlError
-        )
+        failure = self.get_failure(d, FamedlyControlError)
         assert failure.value.code == 502
         assert failure.value.msg.startswith(
             "Famedly Control API: Unexpected response format"
         )
 
     def test_request_fail_with_generic_exception(self) -> None:
-        """Test that client raises FamedlyControlError on any unexpected exception."""
-        self.client.http_client.post_json_get_json = AsyncMock(
+        self.client.http_client.post_json_get_json = AsyncMock(  # type: ignore[method-assign]
             side_effect=RuntimeError("something broke")
         )
         failure = self.get_failure(
-            self.client.get_group_members("test_group"), FamedlyControlError
+            self.client.get_group_members(GROUP_ID), FamedlyControlError
         )
         assert failure.value.code == 500
         assert (
             failure.value.msg
             == "Famedly Control API: Unexpected error: something broke"
-        )
-
-    def test_groups_diffs_request_fail_with_invalid_api_type_error(self) -> None:
-        """
-        Test that client returning 200 with Err message including no type raises `FamedlyControlError` with 500 code.
-        NOTE that this is to test basic validation of the other error response model and that it functions as expected.
-        """
-        self.client.http_client.post_json_get_json = AsyncMock(
-            return_value={"Err": {"Api": "SomeRandomError"}}
-        )
-        failure = self.get_failure(
-            self.client.get_all_groups_diffs("1"), FamedlyControlError
-        )
-
-        assert failure.value.code == 500
-        assert (
-            failure.value.msg == "Famedly Control API: Unexpected error response format"
-        )
-
-    def test_groups_diffs_request_fail_with_invalid_request_type_error(self) -> None:
-        """
-        Test that client returning 200 with Err message including InvalidRequest specific errors raises
-        `FamedlyControlError` with 500 code.
-        """
-        self.client.http_client.post_json_get_json = AsyncMock(
-            return_value={
-                "Err": {
-                    "type": "InvalidRequest",
-                    "errors": [{"foot": "My Foot hurts!"}],
-                }
-            }
-        )
-        failure = self.get_failure(
-            self.client.get_all_groups_diffs("1"), FamedlyControlError
-        )
-
-        assert failure.value.code == 400
-        assert (
-            failure.value.msg
-            == "Famedly Control API: InvalidRequest, self.errors=[{'foot': 'My Foot hurts!'}]"
-        )
-
-    def test_groups_diffs_request_fail_with_unknown_sync_token_error(self) -> None:
-        """Test that client returns 200 with Err message with unknown type raises `FamedlyUnknownSyncTokenError`."""
-        self.client.http_client.post_json_get_json = AsyncMock(
-            return_value={"Err": {"type": "Api", "error": "UnknownSyncToken"}}
-        )
-        # There isn't really much to do here, the Exception itself is boring by design
-        self.get_failure(
-            self.client.get_all_groups_diffs("1"), FamedlyUnknownSyncTokenError
         )

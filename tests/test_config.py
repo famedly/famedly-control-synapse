@@ -16,19 +16,6 @@ import pytest
 from pydantic import HttpUrl, ValidationError
 
 from famedly_control_synapse.famedly_control import FamedlyControl
-from tests.utils.jwt_keys import JWK_PATH, SERVICE_ACCOUNT_PATH
-
-
-def _jwt_auth(**overrides):
-    auth = {
-        "token_endpoint": "https://idp.example.com/oauth/v2/token",
-        "aud": "https://idp.example.com",
-        "iss": "service-user",
-        "sub": "service-user",
-        "jwk_path": JWK_PATH,
-    }
-    auth.update(overrides)
-    return auth
 
 
 class TestConfigParsing:
@@ -37,7 +24,7 @@ class TestConfigParsing:
         config_dict = {
             "famedly_control": {
                 "api_url": "https://api.example.com",
-                "jwt_auth": _jwt_auth(),
+                "token_file": "/run/token",
             },
             "auth_provider": "https://idp.example.com/",
             "admin_user": "admin",
@@ -45,7 +32,8 @@ class TestConfigParsing:
         config = FamedlyControl.parse_config(config_dict)
 
         assert config.famedly_control.api_url == HttpUrl("https://api.example.com")
-        assert config.famedly_control.jwt_auth.jwk_path == JWK_PATH
+        assert config.famedly_control.token_file == "/run/token"
+        assert config.famedly_control.host is None
         assert config.auth_provider == "https://idp.example.com/"
         assert config.admin_user == "admin"
 
@@ -63,7 +51,7 @@ class TestConfigParsing:
         """Test that missing api_url raises ValidationError."""
         config_dict = {
             "famedly_control": {
-                "jwt_auth": _jwt_auth(),
+                "token_file": "/run/token",
             },
             "auth_provider": "https://idp.example.com/",
             "admin_user": "admin",
@@ -72,8 +60,8 @@ class TestConfigParsing:
         with pytest.raises(ValidationError):
             FamedlyControl.parse_config(config_dict)
 
-    def test_missing_jwt_auth(self):
-        """Test that missing jwt_auth raises ValidationError."""
+    def test_missing_token_file(self):
+        """Test that missing token_file raises ValidationError."""
         config_dict = {
             "famedly_control": {
                 "api_url": "https://api.example.com",
@@ -90,7 +78,7 @@ class TestConfigParsing:
         config_dict = {
             "famedly_control": {
                 "api_url": "ftp://example.com",
-                "jwt_auth": _jwt_auth(),
+                "token_file": "/run/token",
             },
             "auth_provider": "https://idp.example.com/",
             "admin_user": "admin",
@@ -99,73 +87,39 @@ class TestConfigParsing:
         with pytest.raises(ValidationError):
             FamedlyControl.parse_config(config_dict)
 
-    def test_no_key_source(self):
-        """Neither jwk_path nor zitadel_service_account_path set is rejected."""
-        auth = _jwt_auth()
-        del auth["jwk_path"]
-        config_dict = {
-            "famedly_control": {"api_url": "https://api.example.com", "jwt_auth": auth},
-            "auth_provider": "https://idp.example.com/",
-        }
-
-        with pytest.raises(ValidationError):
-            FamedlyControl.parse_config(config_dict)
-
-    def test_both_key_sources(self):
-        """Setting both key sources at once is rejected."""
+    def test_host(self):
+        """The optional host is kept as given."""
         config_dict = {
             "famedly_control": {
-                "api_url": "https://api.example.com",
-                "jwt_auth": _jwt_auth(
-                    zitadel_service_account_path=SERVICE_ACCOUNT_PATH
-                ),
-            },
-            "auth_provider": "https://idp.example.com/",
-            "admin_user": "admin",
-        }
-
-        with pytest.raises(ValidationError):
-            FamedlyControl.parse_config(config_dict)
-
-    def test_jwk_requires_iss_sub(self):
-        """iss and sub are required when using a raw JWK."""
-        auth = _jwt_auth()
-        del auth["iss"]
-        config_dict = {
-            "famedly_control": {"api_url": "https://api.example.com", "jwt_auth": auth},
-            "auth_provider": "https://idp.example.com/",
-        }
-
-        with pytest.raises(ValidationError):
-            FamedlyControl.parse_config(config_dict)
-
-    def test_service_account_without_iss_sub(self):
-        """A service account file may omit iss/sub (derived from userId)."""
-        config_dict = {
-            "famedly_control": {
-                "api_url": "https://api.example.com",
-                "jwt_auth": {
-                    "token_endpoint": "https://idp.example.com/oauth/v2/token",
-                    "aud": "https://idp.example.com",
-                    "zitadel_service_account_path": SERVICE_ACCOUNT_PATH,
-                },
+                "api_url": "http://fc.famedly-control.svc:8080/fc/group_membership_diff",
+                "token_file": "/run/token",
+                "host": "example.org",
             },
             "auth_provider": "https://idp.example.com/",
             "admin_user": "admin",
         }
         config = FamedlyControl.parse_config(config_dict)
-        assert config.famedly_control.jwt_auth.iss is None
-        assert (
-            config.famedly_control.jwt_auth.zitadel_service_account_path
-            == SERVICE_ACCOUNT_PATH
-        )
+        assert config.famedly_control.host == "example.org"
+
+    def test_blank_token_file(self):
+        """A whitespace-only token_file raises ValidationError."""
+        config_dict = {
+            "famedly_control": {
+                "api_url": "https://api.example.com",
+                "token_file": "  ",
+            },
+            "auth_provider": "https://idp.example.com/",
+            "admin_user": "admin",
+        }
+        with pytest.raises(ValidationError):
+            FamedlyControl.parse_config(config_dict)
 
     def test_missing_admin_user(self):
         """Test that missing admin_user raises ValidationError."""
         config_dict = {
             "famedly_control": {
                 "api_url": "https://api.example.com",
-                "jwt_auth": _jwt_auth(),
+                "token_file": "/run/token",
             },
             "auth_provider": "https://idp.example.com/",
         }
@@ -178,7 +132,7 @@ class TestConfigParsing:
         config_dict = {
             "famedly_control": {
                 "api_url": "https://api.example.com",
-                "jwt_auth": _jwt_auth(),
+                "token_file": "/run/token",
             },
             "auth_provider": "https://idp.example.com/",
             "admin_user": "",
@@ -197,7 +151,7 @@ class TestConfigParsing:
         config_dict = {
             "famedly_control": {
                 "api_url": "https://api.example.com",
-                "jwt_auth": _jwt_auth(),
+                "token_file": "/run/token",
             },
             "auth_provider": "https://idp.example.com/",
             "admin_user": admin_user,
