@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-22
+
+- chore: add support for python 3.14 and 3.15 (FrenchGithubUser)
+- feat: include power levels in the room list endpoint (FrenchGithubUser)
+- chore: drop python 3.10 support, as 3.10 is EOL and synapse also dropped support for it (FrenchGithubUser)
+
 ## [0.2.0] - 2026-09-18
 
 - bump: Publish github workflow to more recent commit hash (Jason Little)
